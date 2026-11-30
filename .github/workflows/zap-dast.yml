@@ -168,7 +168,7 @@ jobs:
           docker rm -f pai4-webgoat || true
           docker network rm pai4-net || true
 
-       - name: Importar informe ZAP en DefectDojo
+      - name: Importar informe ZAP en DefectDojo
         env:
           DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
           DEFECTDOJO_API_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
