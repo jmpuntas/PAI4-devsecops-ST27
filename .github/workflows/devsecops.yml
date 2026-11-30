@@ -2,14 +2,22 @@ name: DevSecOps SAST & SCA
 
 on:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
+      - integracion-sast-sca
   pull_request:
-    branches: [ "main" ]
+    branches:
+      - main
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   security-scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -17,37 +25,66 @@ jobs:
       - name: Set up JDK & Maven cache
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
+          java-version: '25'
           distribution: 'temurin'
           cache: 'maven'
 
       - name: Install Maven dependencies
-        run: mvn install -DskipTests -B
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -DskipTests package
+
+      - name: Install Semgrep
+        run: |
+          python3 -m venv "$RUNNER_TEMP/semgrep-venv"
+          "$RUNNER_TEMP/semgrep-venv/bin/pip" install semgrep==1.187.0
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" --version
 
       - name: Run Semgrep (SAST)
-        uses: semgrep/semgrep-action@v1
-        continue-on-error: true
-        with:
-          config: p/java
-        env:
-          SEMGREP_R2C_INTERNAL_EXCLUSION_PATTERNS: ""
-          SEMGREP_SEND_METRICS: "false"
+        run: |
+          "$RUNNER_TEMP/semgrep-venv/bin/semgrep" scan \
+            --config p/java \
+            --metrics off \
+            --json \
+            --output semgrep-report.json \
+            .
 
       - name: Run Trivy (SCA)
-        uses: aquasecurity/trivy-action@master
-        continue-on-error: true
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: 'fs'
           scan-ref: '.'
           format: 'json'
           output: 'trivy-report.json'
           scanners: 'vuln'
-          severity: 'CRITICAL,HIGH'
-          ignore-unfixed: true
+          severity: 'UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL'
+          ignore-unfixed: false
+          exit-code: '0'
+
+      - name: Validate security reports
+        run: |
+          test -s semgrep-report.json
+          test -s trivy-report.json
+
+          jq -e '.results | type == "array"' semgrep-report.json
+          jq -e '.Results | type == "array"' trivy-report.json
+
+          echo "Security reports generated correctly"
+
+      - name: Security results summary
+        run: |
+          echo "Semgrep findings:"
+          jq '.results | length' semgrep-report.json
+
+          echo "Trivy vulnerabilities:"
+          jq '[.Results[]? | .Vulnerabilities[]?] | length' trivy-report.json
 
       - name: Upload security reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: security-reports
-          path: trivy-report.json
+          path: |
+            semgrep-report.json
+            trivy-report.json
+          retention-days: 14
