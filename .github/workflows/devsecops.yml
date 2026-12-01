@@ -32,7 +32,7 @@ jobs:
       - name: Install Maven dependencies
         run: |
           chmod +x mvnw
-          ./mvnw -B -DskipTests package
+          mvn -B -DskipTests package
 
       - name: Install Semgrep
         run: |
