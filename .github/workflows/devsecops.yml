@@ -88,3 +88,60 @@ jobs:
             semgrep-report.json
             trivy-report.json
           retention-days: 14
+
+      - name: Importar informes SAST y SCA en DefectDojo
+        if: github.event_name == 'push' && github.ref == 'refs/heads/integracion-sast-sca'
+        env:
+          DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
+          DEFECTDOJO_API_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          DEFECTDOJO_PROXY_KEY: ${{ secrets.DEFECTDOJO_PROXY_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          : "${DEFECTDOJO_URL:?Falta el secreto DEFECTDOJO_URL}"
+          : "${DEFECTDOJO_API_TOKEN:?Falta el token}"
+          : "${DEFECTDOJO_PROXY_KEY:?Falta la clave del proxy}"
+
+          importar() {
+            local herramienta="$1"
+            local test_id="$2"
+            local scan_type="$3"
+            local informe="$4"
+            local http_code
+
+            test -s "$informe"
+
+            echo "Enviando informe de $herramienta..."
+
+            http_code=$(curl --silent --show-error \
+              --connect-timeout 20 \
+              --max-time 180 \
+              --output "$RUNNER_TEMP/dojo-${test_id}.json" \
+              --write-out "%{http_code}" \
+              --request POST \
+              --header "Authorization: Token $DEFECTDOJO_API_TOKEN" \
+              --header "X-Proxy-Key: $DEFECTDOJO_PROXY_KEY" \
+              --form "test=$test_id" \
+              --form "scan_type=$scan_type" \
+              --form "minimum_severity=Info" \
+              --form "active=true" \
+              --form "verified=false" \
+              --form "close_old_findings=false" \
+              --form "file=@$informe" \
+              "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/")
+
+            echo "Respuesta HTTP de $herramienta: $http_code"
+
+            if [[ "$http_code" != 2* ]]; then
+              echo "ERROR: Fallo al importar $herramienta"
+              return 1
+            fi
+
+            echo "$herramienta importado correctamente."
+          }
+
+          importar "Semgrep" "2" "Semgrep JSON Report" "semgrep-report.json"
+          importar "Trivy" "3" "Trivy Scan" "trivy-report.json"
+
+          echo "Integracion SAST y SCA completada."
