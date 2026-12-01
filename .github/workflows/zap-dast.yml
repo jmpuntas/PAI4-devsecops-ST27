@@ -1,0 +1,209 @@
+
+name: DAST - OWASP ZAP
+
+on:
+  push:
+    branches:
+      - integrante2-dast
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dast:
+    name: Analisis DAST de WebGoat
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+
+      - name: Descargar codigo fuente
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Compilar WebGoat
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -DskipTests package
+
+      - name: Construir imagen Docker
+        run: |
+          docker build -t pai4-webgoat:${GITHUB_SHA} .
+
+      - name: Crear red Docker
+        run: |
+          docker network create pai4-net
+
+      - name: Desplegar WebGoat
+        run: |
+          docker run -d \
+            --name pai4-webgoat \
+            --network pai4-net \
+            --no-healthcheck \
+            -p 127.0.0.1:8080:8080 \
+            -e TZ=Europe/Madrid \
+            pai4-webgoat:${GITHUB_SHA}
+
+      - name: Comprobar disponibilidad
+        run: |
+          for i in $(seq 1 60); do
+            if curl --fail --silent --max-time 5 \
+              http://127.0.0.1:8080/WebGoat/login \
+              -o /dev/null; then
+              echo "WebGoat disponible"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "WebGoat no esta disponible"
+          exit 1
+
+      - name: Preparar usuario de pruebas
+        run: |
+          WEBGOAT_USER="zapci2026"
+          WEBGOAT_PASS=$(openssl rand -hex 5)
+
+          echo "::add-mask::$WEBGOAT_PASS"
+
+          BASE_URL="http://127.0.0.1:8080/WebGoat"
+          COOKIE_FILE=$(mktemp)
+          PAGE_FILE=$(mktemp)
+
+          trap 'rm -f "$COOKIE_FILE" "$PAGE_FILE"' EXIT
+
+          echo "Registrando usuario de pruebas..."
+
+          REGISTER_CODE=$(curl -sS \
+            --data-urlencode "username=$WEBGOAT_USER" \
+            --data-urlencode "password=$WEBGOAT_PASS" \
+            --data-urlencode "matchingPassword=$WEBGOAT_PASS" \
+            --data-urlencode "agree=agree" \
+            -o /dev/null \
+            -w "%{http_code}" \
+            "$BASE_URL/register.mvc")
+
+          if [ "$REGISTER_CODE" != "302" ]; then
+            echo "ERROR: No se ha podido registrar el usuario."
+            echo "Codigo HTTP: $REGISTER_CODE"
+            exit 1
+          fi
+
+          echo "Registro completado."
+          echo "Comprobando inicio de sesion..."
+
+          curl -fsS \
+            -c "$COOKIE_FILE" \
+            --data-urlencode "username=$WEBGOAT_USER" \
+            --data-urlencode "password=$WEBGOAT_PASS" \
+            "$BASE_URL/login" \
+            -o /dev/null
+
+          HTTP_CODE=$(curl -sS \
+            -b "$COOKIE_FILE" \
+            -o "$PAGE_FILE" \
+            -w "%{http_code}" \
+            "$BASE_URL/start.mvc")
+
+          if [ "$HTTP_CODE" != "200" ] || ! grep -Fq "$WEBGOAT_USER" "$PAGE_FILE"; then
+            echo "ERROR: No se ha podido verificar la autenticacion."
+            echo "Codigo HTTP: $HTTP_CODE"
+            exit 1
+          fi
+
+          echo "Usuario registrado y autenticado correctamente."
+
+          echo "WEBGOAT_USER=$WEBGOAT_USER" >> "$GITHUB_ENV"
+          echo "WEBGOAT_PASS=$WEBGOAT_PASS" >> "$GITHUB_ENV"
+      - name: Preparar directorio de informes
+        run: |
+          mkdir -p zap-results
+          cp security/zap/zap-auth.yaml zap-results/
+          chmod 777 zap-results
+
+      - name: Ejecutar OWASP ZAP
+        run: |
+          set +e
+
+          docker run --rm \
+            --network pai4-net \
+            -e WEBGOAT_USER \
+            -e WEBGOAT_PASS \
+            -v "${{ github.workspace }}/zap-results:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap.sh -cmd -autorun /zap/wrk/zap-auth.yaml
+
+          resultado=$?
+          set -e
+
+          echo "Codigo de salida de ZAP: $resultado"
+
+          if [ "$resultado" -ne 0 ] && [ "$resultado" -ne 2 ]; then
+            exit "$resultado"
+          fi
+
+          test -s zap-results/webgoat-auth.xml
+          test -s zap-results/webgoat-auth.html
+
+      - name: Guardar informes DAST
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: informes-dast-zap
+          path: |
+            zap-results/webgoat-auth.html
+            zap-results/webgoat-auth.xml
+          retention-days: 14
+
+      - name: Eliminar entorno de pruebas
+        if: always()
+        run: |
+          docker rm -f pai4-webgoat || true
+          docker network rm pai4-net || true
+
+      - name: Importar informe ZAP en DefectDojo
+        env:
+          DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
+          DEFECTDOJO_API_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          DEFECTDOJO_PROXY_KEY: ${{ secrets.DEFECTDOJO_PROXY_KEY }}
+        run: |
+          set -euo pipefail
+
+          REPORT="zap-results/webgoat-auth.xml"
+
+          test -s "$REPORT"
+
+          echo "Enviando informe XML a DefectDojo..."
+
+          HTTP_CODE=$(curl --silent --show-error \
+            --connect-timeout 20 \
+            --max-time 180 \
+            --output dojo-response.json \
+            --write-out "%{http_code}" \
+            --request POST \
+            --header "Authorization: Token $DEFECTDOJO_API_TOKEN" \
+            --header "X-Proxy-Key: $DEFECTDOJO_PROXY_KEY" \
+            --form "test=1" \
+            --form "scan_type=ZAP Scan" \
+            --form "minimum_severity=Info" \
+            --form "active=true" \
+            --form "verified=false" \
+            --form "close_old_findings=false" \
+            --form "file=@$REPORT" \
+            "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/")
+
+          echo "Respuesta HTTP de DefectDojo: $HTTP_CODE"
+
+          if [[ "$HTTP_CODE" != 2* ]]; then
+            echo "ERROR: No se ha podido importar el informe."
+            exit 1
+          fi
+
+          echo "Informe importado correctamente en DefectDojo."
