@@ -17,11 +17,10 @@ defaults:
     shell: bash
 
 jobs:
-  security-scan:
-    name: Build, SAST, SCA y Gate A
+  build:
+    name: Build - Maven y Docker
     runs-on: ubuntu-latest
     timeout-minutes: 30
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -52,6 +51,42 @@ jobs:
           retention-days: 14
           if-no-files-found: error
           overwrite: true
+
+      - name: Guardar resultados de Maven para SAST y SCA
+        run: |
+          set -euo pipefail
+          find . -type d -name target -prune -print0 > "$RUNNER_TEMP/maven-targets.list"
+          test -s "$RUNNER_TEMP/maven-targets.list"
+          tar -czf "$RUNNER_TEMP/webgoat-build-output.tar.gz" --null -T "$RUNNER_TEMP/maven-targets.list"
+
+      - name: Publicar resultados de Maven
+        uses: actions/upload-artifact@v4
+        with:
+          name: webgoat-build-output
+          path: ${{ runner.temp }}/webgoat-build-output.tar.gz
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true
+
+  security-scan:
+    name: Analisis SAST y SCA
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Descargar resultados de Maven
+        uses: actions/download-artifact@v4
+        with:
+          name: webgoat-build-output
+          path: ${{ runner.temp }}/webgoat-build-output
+
+      - name: Restaurar resultados de Maven
+        run: |
+          tar -xzf "$RUNNER_TEMP/webgoat-build-output/webgoat-build-output.tar.gz"
 
       - name: Install Semgrep
         run: |
@@ -98,6 +133,34 @@ jobs:
           echo "Trivy vulnerabilities:"
           jq '[.Results[]? | .Vulnerabilities[]?] | length' trivy-report.json
 
+      - name: Upload security reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-reports
+          path: |
+            semgrep-report.json
+            trivy-report.json
+          retention-days: 14
+          overwrite: true
+
+  gate-a:
+    name: Quality Gate A - no bloqueante
+    needs: security-scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Descargar informes SAST y SCA
+        uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: .
+
+      - name: Validar informes antes de evaluar el gate
+        run: |
+          jq -e '.results | type == "array"' semgrep-report.json
+          jq -e '.Results | type == "array"' trivy-report.json
+
       - name: Quality Gate A - aviso SAST y SCA
         run: |
           set -euo pipefail
@@ -112,20 +175,9 @@ jobs:
             echo "### Gate A: SUPERADO" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload security reports
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: security-reports
-          path: |
-            semgrep-report.json
-            trivy-report.json
-          retention-days: 14
-          overwrite: true
-
   dast:
     name: Staging y DAST
-    needs: security-scan
+    needs: gate-a
     uses: ./.github/workflows/zap-dast.yml
 
   gate-b:
@@ -185,7 +237,7 @@ jobs:
 
   import-defectdojo:
     name: Importacion final en DefectDojo
-    needs: [security-scan, dast, gate-b]
+    needs: [build, security-scan, gate-a, dast, gate-b]
     if: always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 15

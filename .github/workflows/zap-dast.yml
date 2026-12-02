@@ -11,13 +11,11 @@ defaults:
     shell: bash
 
 jobs:
-  dast:
-    name: Analisis DAST de WebGoat
+  staging:
+    name: Staging - despliegue y disponibilidad
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 15
     steps:
-
       - name: Descargar codigo fuente
         uses: actions/checkout@v4
 
@@ -37,6 +35,61 @@ jobs:
           docker network create pai4-net
 
       - name: Desplegar WebGoat
+        run: |
+          docker run -d \
+            --name pai4-webgoat \
+            --network pai4-net \
+            --no-healthcheck \
+            -p 127.0.0.1:8080:8080 \
+            -e TZ=Europe/Madrid \
+            pai4-webgoat:${GITHUB_SHA}
+
+      - name: Comprobar disponibilidad
+        run: |
+          for i in $(seq 1 60); do
+            if curl --fail --silent --max-time 5 \
+              http://127.0.0.1:8080/WebGoat/login \
+              -o /dev/null; then
+              echo "WebGoat disponible"
+              exit 0
+            fi
+            sleep 5
+          done
+
+          echo "WebGoat no esta disponible"
+          exit 1
+
+      - name: Eliminar entorno de pruebas
+        if: always()
+        run: |
+          docker rm -f pai4-webgoat || true
+          docker network rm pai4-net || true
+
+  dast:
+    name: DAST - OWASP ZAP autenticado
+    needs: staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar codigo fuente
+        uses: actions/checkout@v4
+
+      - name: Descargar imagen construida en Build
+        uses: actions/download-artifact@v4
+        with:
+          name: webgoat-image
+          path: ${{ runner.temp }}/webgoat-image
+
+      - name: Cargar imagen Docker
+        run: |
+          gzip -dc "$RUNNER_TEMP/webgoat-image/webgoat-image.tar.gz" | docker load
+          docker image inspect pai4-webgoat:${GITHUB_SHA} > /dev/null
+
+      - name: Crear red Docker
+        run: |
+          docker network create pai4-net
+
+      - name: Restaurar entorno WebGoat para DAST
         run: |
           docker run -d \
             --name pai4-webgoat \
