@@ -1,14 +1,14 @@
-
 name: DAST - OWASP ZAP
 
 on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   dast:
@@ -21,21 +21,16 @@ jobs:
       - name: Descargar codigo fuente
         uses: actions/checkout@v4
 
-      - name: Configurar Java 25
-        uses: actions/setup-java@v4
+      - name: Descargar imagen construida en Build
+        uses: actions/download-artifact@v4
         with:
-          distribution: temurin
-          java-version: '25'
-          cache: maven
+          name: webgoat-image
+          path: ${{ runner.temp }}/webgoat-image
 
-      - name: Compilar WebGoat
+      - name: Cargar imagen Docker
         run: |
-          chmod +x mvnw
-          ./mvnw -B -DskipTests package
-
-      - name: Construir imagen Docker
-        run: |
-          docker build -t pai4-webgoat:${GITHUB_SHA} .
+          gzip -dc "$RUNNER_TEMP/webgoat-image/webgoat-image.tar.gz" | docker load
+          docker image inspect pai4-webgoat:${GITHUB_SHA} > /dev/null
 
       - name: Crear red Docker
         run: |
@@ -161,49 +156,10 @@ jobs:
             zap-results/webgoat-auth.html
             zap-results/webgoat-auth.xml
           retention-days: 14
+          overwrite: true
 
       - name: Eliminar entorno de pruebas
         if: always()
         run: |
           docker rm -f pai4-webgoat || true
           docker network rm pai4-net || true
-
-      - name: Importar informe ZAP en DefectDojo
-        env:
-          DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
-          DEFECTDOJO_API_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
-          DEFECTDOJO_PROXY_KEY: ${{ secrets.DEFECTDOJO_PROXY_KEY }}
-        run: |
-          set -euo pipefail
-
-          REPORT="zap-results/webgoat-auth.xml"
-
-          test -s "$REPORT"
-
-          echo "Enviando informe XML a DefectDojo..."
-
-          HTTP_CODE=$(curl --silent --show-error \
-            --connect-timeout 20 \
-            --max-time 180 \
-            --output dojo-response.json \
-            --write-out "%{http_code}" \
-            --request POST \
-            --header "Authorization: Token $DEFECTDOJO_API_TOKEN" \
-            --header "X-Proxy-Key: $DEFECTDOJO_PROXY_KEY" \
-            --form "test=1" \
-            --form "scan_type=ZAP Scan" \
-            --form "minimum_severity=Info" \
-            --form "active=true" \
-            --form "verified=false" \
-            --form "close_old_findings=false" \
-            --form "file=@$REPORT" \
-            "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/")
-
-          echo "Respuesta HTTP de DefectDojo: $HTTP_CODE"
-
-          if [[ "$HTTP_CODE" != 2* ]]; then
-            echo "ERROR: No se ha podido importar el informe."
-            exit 1
-          fi
-
-          echo "Informe importado correctamente en DefectDojo."

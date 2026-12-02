@@ -1,4 +1,4 @@
-name: DevSecOps SAST & SCA
+name: DevSecOps ST27
 
 on:
   push:
@@ -12,8 +12,13 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   security-scan:
+    name: Build, SAST, SCA y Gate A
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -32,6 +37,21 @@ jobs:
         run: |
           chmod +x mvnw
           mvn -B -DskipTests package
+
+      - name: Construir imagen Docker de WebGoat
+        run: |
+          docker build -t pai4-webgoat:${GITHUB_SHA} .
+          docker save pai4-webgoat:${GITHUB_SHA} | gzip -1 > "$RUNNER_TEMP/webgoat-image.tar.gz"
+
+      - name: Guardar imagen para staging
+        uses: actions/upload-artifact@v4
+        with:
+          name: webgoat-image
+          path: ${{ runner.temp }}/webgoat-image.tar.gz
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
+          overwrite: true
 
       - name: Install Semgrep
         run: |
@@ -78,6 +98,20 @@ jobs:
           echo "Trivy vulnerabilities:"
           jq '[.Results[]? | .Vulnerabilities[]?] | length' trivy-report.json
 
+      - name: Quality Gate A - aviso SAST y SCA
+        run: |
+          set -euo pipefail
+          SAST=$(jq '[.results[] | select(.extra.severity == "ERROR")] | length' semgrep-report.json)
+          SCA=$(jq '[.Results[]? | .Vulnerabilities[]? | select(.Severity == "HIGH" or .Severity == "CRITICAL")] | length' trivy-report.json)
+          echo "Semgrep ERROR: $SAST"
+          echo "Trivy HIGH/CRITICAL: $SCA"
+          if (( SAST + SCA >= 1 )); then
+            echo "::warning title=Quality Gate A::Hallazgos graves detectados. El pipeline continua hacia staging y DAST."
+            echo "### Gate A: AVISO - SAST ERROR=$SAST, SCA HIGH/CRITICAL=$SCA" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "### Gate A: SUPERADO" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload security reports
         uses: actions/upload-artifact@v4
         if: always()
@@ -87,33 +121,108 @@ jobs:
             semgrep-report.json
             trivy-report.json
           retention-days: 14
+          overwrite: true
 
-      - name: Importar informes SAST y SCA en DefectDojo
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  dast:
+    name: Staging y DAST
+    needs: security-scan
+    uses: ./.github/workflows/zap-dast.yml
+
+  gate-b:
+    name: Quality Gate B - bloqueante
+    needs: [security-scan, dast]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Descargar informes SAST y SCA
+        uses: actions/download-artifact@v4
+        with:
+          name: security-reports
+          path: reports/static
+
+      - name: Descargar informe DAST
+        uses: actions/download-artifact@v4
+        with:
+          name: informes-dast-zap
+          path: reports/dast
+
+      - name: Evaluar hallazgos graves de los tres analisis
+        run: |
+          python3 - <<'PYTHON'
+          import json, os, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          semgrep = json.loads(Path('reports/static/semgrep-report.json').read_text())
+          trivy = json.loads(Path('reports/static/trivy-report.json').read_text())
+          zap = ET.parse('reports/dast/webgoat-auth.xml').getroot()
+          if not isinstance(semgrep['results'], list) or not isinstance(trivy['Results'], list):
+              raise ValueError('Formato JSON inesperado')
+          if zap.tag != 'OWASPZAPReport' or zap.find('site') is None:
+              raise ValueError('Informe ZAP sin sitio analizado o formato inesperado')
+
+          sast = sum(x['extra']['severity'] == 'ERROR' for x in semgrep['results'])
+          sca = sum(x['Severity'] in ('HIGH', 'CRITICAL')
+                    for r in trivy['Results'] for x in (r.get('Vulnerabilities') or []))
+          risks = [int(a.findtext('riskcode')) for a in zap.findall('.//alertitem')]
+          if any(r not in (0, 1, 2, 3) for r in risks):
+              raise ValueError('Nivel de riesgo ZAP inesperado')
+          dast_high = risks.count(3)
+          dast_medium = risks.count(2)
+          total = sast + sca + dast_high
+          msg = (f'Semgrep ERROR: {sast}; Trivy HIGH/CRITICAL: {sca}; '
+                 f'ZAP HIGH: {dast_high}; ZAP MEDIUM (informativo): {dast_medium}; '
+                 f'Total grave: {total}')
+          print(msg)
+          blocked = total >= 1
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(f"### Gate B: {'BLOQUEADO' if blocked else 'SUPERADO'}\n\n{msg}\n")
+          if blocked:
+              print('::error title=Quality Gate B::Umbral grave incumplido. Despliegue no autorizado.')
+              sys.exit(1)
+          print('Quality Gate B superado.')
+          PYTHON
+
+  import-defectdojo:
+    name: Importacion final en DefectDojo
+    needs: [security-scan, dast, gate-b]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Descargar informes SAST y SCA
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: security-reports
+          path: reports/static
+
+      - name: Descargar informe DAST
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: informes-dast-zap
+          path: reports/dast
+
+      - name: Importar todos los informes disponibles
         env:
           DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
           DEFECTDOJO_API_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
           DEFECTDOJO_PROXY_KEY: ${{ secrets.DEFECTDOJO_PROXY_KEY }}
-        shell: bash
         run: |
           set -euo pipefail
-
           : "${DEFECTDOJO_URL:?Falta el secreto DEFECTDOJO_URL}"
           : "${DEFECTDOJO_API_TOKEN:?Falta el token}"
           : "${DEFECTDOJO_PROXY_KEY:?Falta la clave del proxy}"
 
           importar() {
-            local herramienta="$1"
-            local test_id="$2"
-            local scan_type="$3"
-            local informe="$4"
-            local http_code
-
-            test -s "$informe"
-
+            local herramienta="$1" test_id="$2" scan_type="$3" informe="$4" http_code
+            if [[ ! -s "$informe" ]]; then
+              echo "::error::Informe de $herramienta no disponible."
+              return 1
+            fi
             echo "Enviando informe de $herramienta..."
-
-            http_code=$(curl --silent --show-error \
+            if ! http_code=$(curl --silent --show-error \
               --connect-timeout 20 \
               --max-time 180 \
               --output "$RUNNER_TEMP/dojo-${test_id}.json" \
@@ -128,19 +237,30 @@ jobs:
               --form "verified=false" \
               --form "close_old_findings=false" \
               --form "file=@$informe" \
-              "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/")
-
-            echo "Respuesta HTTP de $herramienta: $http_code"
-
-            if [[ "$http_code" != 2* ]]; then
-              echo "ERROR: Fallo al importar $herramienta"
+              "${DEFECTDOJO_URL%/}/api/v2/reimport-scan/"); then
+              echo "::error::Fallo de conexion al importar $herramienta."
               return 1
             fi
-
+            echo "Respuesta HTTP de $herramienta: $http_code"
+            if [[ "$http_code" != 2* ]]; then
+              echo "::error::DefectDojo rechazo $herramienta."
+              return 1
+            fi
             echo "$herramienta importado correctamente."
           }
 
-          importar "Semgrep" "2" "Semgrep JSON Report" "semgrep-report.json"
-          importar "Trivy" "3" "Trivy Scan" "trivy-report.json"
+          fallo=0
+          importar "Semgrep" "2" "Semgrep JSON Report" "reports/static/semgrep-report.json" || fallo=1
+          importar "Trivy" "3" "Trivy Scan" "reports/static/trivy-report.json" || fallo=1
+          importar "ZAP" "1" "ZAP Scan" "reports/dast/webgoat-auth.xml" || fallo=1
+          exit "$fallo"
 
-          echo "Integracion SAST y SCA completada."
+  autorizacion:
+    name: Autorizacion de despliegue (simulada)
+    needs: [gate-b, import-defectdojo]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Confirmar autorizacion
+        run: echo "Controles superados. Despliegue autorizado en teoria; WebGoat no se despliega en produccion."
